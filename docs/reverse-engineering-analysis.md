@@ -1,87 +1,90 @@
-# `ApplePrecisionTrackpadBluetooth.sys` (v6.1.8000.6) 蓝牙卡顿反汇编与协议分析
+# Reverse-Engineering Analysis: `ApplePrecisionTrackpadBluetooth.sys` (v6.1.8000.6) Bluetooth Stutter on Magic Trackpad 3 (`PID 0324`)
 
-本文记录针对 Apple Boot Camp 提取版蓝牙精确式触控板驱动 `ApplePrecisionTrackpadBluetooth.sys`（版本 `6.1.8000.6`，时间戳 `2022-04-08`，映像大小 `41,896` 字节）在驱动 **Apple Magic Trackpad 3（`VID_004C&PID_0324`）** 时的逆向拆解对比。
+This document details an x86-64 disassembly and HID protocol comparison between Apple's Boot Camp driver `ApplePrecisionTrackpadBluetooth.sys` (version `6.1.8000.6`, timestamp `2022-04-08`, `41,896` bytes) and the modern open-source filter `AmtPtpHidFilter.sys` (`MagicTrackpad2ForWindows v2.3`) when driving an **Apple Magic Trackpad 3 (`VID_004C&PID_0324`)** over Bluetooth.
 
 ---
 
-## 1. 设备拓扑与 INF 绑定差异
+## 1. Device Tree Topology & INF Binding Differences
 
-### 旧版 Boot Camp 提取驱动 (`ApplePrecisionTrackpadBluetooth.inf`, `6.1.8000.6`)
-- INF 中仅声明了二代硬件 ID：
+### Legacy Boot Camp Driver (`ApplePrecisionTrackpadBluetooth.inf`, `6.1.8000.6`)
+- The INF only declares the Magic Trackpad 2 hardware ID:
   ```ini
   BTHENUM\{00001124-0000-1000-8000-00805f9b34fb}_VID&0001004c_PID&0265
   ```
-- 在三代触控板（`PID&0324`）上通常通过设备管理器手动强制指定安装，作为 `LowerFilters` 挂载在父级 `BTHENUM` 蓝牙 HID 传输节点下方（位于 `HidBth` 之下）。
-- 副作用：初次配对时尚未改写描述符，`Col02` 常残留匹配在 `HID_DEVICE_UPR:FF00-FFFF`（`HID-compliant vendor-defined device`），且无 `0x90` 电量属性上报。
+- Users with a Magic Trackpad 3 (`PID&0324`) typically force-install this INF manually via Device Manager (*Have Disk*), attaching `ApplePrecisionTrackpadBluetooth` as a `LowerFilters` driver directly on the parent `BTHENUM` Bluetooth HID transport node (underneath `HidBth`).
+- Side effects:
+  - During initial Bluetooth pairing before descriptor interception takes effect, `Col02` frequently caches `MatchingDeviceId = HID_DEVICE_UPR:FF00-FFFF` (`HID-compliant vendor-defined device`).
+  - Uninstalling the INF without scrubbing `LowerFilters` on the `BTHENUM` registry key can leave a dangling filter reference (`Code 19`).
+  - No battery telemetry (`Report ID 0x90` is explicitly discarded).
 
-### 新版开源签名驱动 (`AmtPtpDevice.inf`, `MagicTrackpad2ForWindows v2.3`)
-- 父级 `BTHENUM` 保持 Windows 原生 `hidbth.inf`（`Bluetooth HID Device`）。
-- INF 原生匹配 `PID&0324` 的子集合：
+### Modern Open-Source Signed Driver (`AmtPtpDevice.inf`, `MagicTrackpad2ForWindows v2.3`)
+- Leaves the parent `BTHENUM` transport node cleanly bound to Windows inbox `hidbth.inf` (`Bluetooth HID Device`).
+- Natively matches `PID&0324` child HID collections in the INF:
   ```ini
   HID\{00001124-0000-1000-8000-00805f9b34fb}_VID&0001004c_PID&0324&Col01 -> AmtPtpHidFilter.sys
   HID\{00001124-0000-1000-8000-00805f9b34fb}_VID&0001004c_PID&0324&Col02 -> NullDevice
   ```
-- 在 `Col01` 下清晰枚举出标准 `HID-compliant touch pad`（`HID_DEVICE_UP:000D_U:0005`）与 `Microsoft Input Configuration Device`（`UP:000D_U:000E`），并定时轮询 `Report ID 0x90` 更新系统设备电量属性。
+- Enumerates a clean child `HID-compliant touch pad` (`HID_DEVICE_UP:000D_U:0005`) and `Microsoft Input Configuration Device` (`UP:000D_U:000E`), while periodically polling `Report ID 0x90` to populate `DEVPKEY_Device_BatteryLife` in Windows.
 
 ---
 
-## 2. `ApplePrecisionTrackpadBluetooth.sys` 关键函数拆解
+## 2. Key Function Map in `ApplePrecisionTrackpadBluetooth.sys`
 
-以默认 ImageBase `0x140000000` 为准：
+Addresses below use the PE default `ImageBase = 0x140000000`:
 
-| 函数地址 | 作用还原 | 发现的问题 |
+| Address | Reconstructed Role | Identified Defect |
 | :--- | :--- | :--- |
-| `0x140001000` | 读取并发送 `[0x53, 0xF1, 0x02, 0x01]` 切换触控板至多指模式 | 全驱动仅在 `0x1400041EF`（收到 `SET_FEATURE 0x04`）处调用一次，**无任何后台重试或休眠唤醒恢复定时器** |
-| `0x140001818` | 解析 `Report ID 0x31` 蓝牙多点触控单帧（每指 9 字节压缩结构） | 仅接受单帧 `0x31`，不处理双帧合并包 |
-| `0x140001A4C` | 单指状态过滤、接触面积与 `Confidence` 计算 | 硬编码新触点 `TouchMajor < 0xC8 (200)` 丢弃、**`Pressure == 0` 直接丢弃**；且在内核态逐指调用双精度浮点 `mulsd` + `sqrt` 计算椭圆面积 |
-| `0x140001BB0` | 输入报告分发器（支持 `0x02`, `0x31`, `0x74`, `0x75`） | 收到独立 8 字节 `0x02` 基础鼠标包时直接原样拷贝透传，不触发多指模式重激活；其余未知 ID 一律返回 `0xC000003E` (`STATUS_DATA_ERROR`) |
-| `0x140003230` | L2CAP 中断通道 (`0xA1`) 读取完成回调 | 在 `+0x338F` 处仅放行 `0x02` 与 `0x31`；`0x13`、`0x30`、`0x60`、`0x90` 及默认分支（含 **`0xF7` 双帧合并包**）全部被置零丢弃 |
+| `0x140001000` | Queries Feature `0xF1` and sends `[0x53, 0xF1, 0x02, 0x01]` to enable multi-touch mode | Invoked from **only one callsite** (`0x1400041EF` on `SET_FEATURE 0x04`). Zero background retry or idle-wake recovery timer. |
+| `0x140001818` | Parses single-frame Bluetooth MT2 reports (`Report ID 0x31`, 4-byte header + 9 bytes/finger) | Rejects anything other than single `0x31` frames. |
+| `0x140001A4C` | Per-finger contact filtering, ellipse area calculation, and `Confidence` bit assignment | Hardcodes `TouchMajor < 0xC8 (200)` drop and **`Pressure == 0` drop** for new contacts; executes kernel-mode `mulsd` + `sqrt` per finger per frame. |
+| `0x140001BB0` | Input report dispatcher (`0x02`, `0x31`, `0x74`, `0x75`) | Passes standalone 8-byte `0x02` basic mouse packets straight through without re-arming multi-touch mode; returns `0xC000003E` (`STATUS_DATA_ERROR`) for all other report IDs. |
+| `0x140003230` | L2CAP Interrupt Channel (`0xA1`) read completion callback | At `+0x338F`, processes only `0x02` and `0x31`; drops `0x13`, `0x30`, `0x60`, `0x90`, and the `default` branch (including **`0xF7` coalesced double packets**). |
 
 ---
 
-## 3. 详细代码级机制还原
+## 3. Disassembly Evidence
 
-### 3.1 L2CAP 中断通道对 `0xF7` 合并包的丢弃（`0x14000338F`）
+### 3.1 `Report ID 0xF7` Coalesced Double-Frame Drop (`0x14000338F`)
 
-在 `0x14000338F` 处，`[rdi]` 指向蓝牙 HID 数据载荷（首字节 `0xA1` 为 BT HID `DATA | INPUT` 头，`[rdi+1]` 为 `Report ID`）：
+At `0x14000338F`, `rdi` points to the raw Bluetooth HID interrupt payload (`[rdi+0] == 0xA1` BT HID `DATA | INPUT` header, `[rdi+1] == Report ID`):
 
 ```asm
 movzx  edx, byte ptr [rdi+1]   ; edx = Report ID
 mov    ecx, edx
-sub    ecx, 2                  ; 0x02: Basic Mouse Report -> 透传 8 字节鼠标包
+sub    ecx, 2                  ; 0x02: Basic Mouse Report -> pass through 8-byte mouse report
 je     14000359Ch
-sub    ecx, 11h                ; 0x13 -> 记录日志并丢弃
+sub    ecx, 11h                ; 0x13 -> log WPP event and drop
 je     140003555h
-sub    ecx, 1Dh                ; 0x30 -> 记录日志并丢弃
+sub    ecx, 1Dh                ; 0x30 -> log WPP event and drop
 je     14000352Eh
-sub    ecx, 1                  ; 0x31: 单帧 MT2 多指触控报告 -> 唯一正常解析分支
+sub    ecx, 1                  ; 0x31: Single MT2 multi-touch frame -> ONLY parsed multi-touch path
 je     140003455h
-sub    ecx, 2Fh                ; 0x60 -> 记录日志并丢弃
+sub    ecx, 2Fh                ; 0x60 -> log WPP event and drop
 je     14000342Bh
-mov    r9d, 30h                ; 0x90: 电量报告 -> 记录日志并丢弃
+mov    r9d, 30h                ; 0x90: Battery status report -> log WPP event and drop
 cmp    ecx, r9d
 je     140003401h
-; default (包括 0xF7 双帧合并包、0xFC/0xFE 分片包):
-; 输出 WPP 错误日志后跳至 14000363Ah -> xor r8d, r8d (0 字节完成请求，两帧全丢)
+; default (includes 0xF7 coalesced two-in-one packet, 0xFC / 0xFE split packets):
+; Logs WPP warning and jumps to 14000363Ah -> xor r8d, r8d (completes read with 0 bytes, discarding both frames)
 ```
 
-**物理现象对应**：
-当无操作数秒后，蓝牙基带进入 **Sniff Subrating**，无线传输间隔拉大到 `22.5 ms ~ 45 ms`，而触控板内部仍以 `~11.1 ms` 产生触控帧。此时每次蓝牙唤醒窗口内都会积压 2 帧，固件将其打包为 `0xF7` 发送；旧驱动将所有 `0xF7` 丢弃，导致指针有效刷新率骤降。用力按下微动（Click）时，按键状态跳变迫使链路退出 Sniff 回到 `11.25 ms` 活跃间隔，固件恢复发送单帧 `0x31`，卡顿随之缓解。
+**Why this causes post-idle choppy cursor movement and recovery on click:**
+When untouched for a short window, the Bluetooth ACL link enters **Sniff Subrating**, stretching transmission slots to `22.5 ms – 45 ms` while the touch controller still samples every `~11.1 ms`. Two frames accumulate before the next transmit window and are encapsulated by the trackpad firmware into a single `0xF7` packet (`0xF7, pkt1_len, <pkt1>, <pkt2>`). Because `ApplePrecisionTrackpadBluetooth.sys` discards every `0xF7` packet, only occasional uncoalesced `0x31` frames reach Windows, slashing effective tracking rate to ~15–25 Hz. Depressing the physical click button forces an immediate exit from Sniff subrating back to the `11.25 ms` active interval, returning traffic to single `0x31` packets.
 
-> **补充说明**：在开源驱动 `MagicTrackpad2ForWindows v2.3` (`AmtPtpHidFilter/Input.c`) 中，虽然 `0xF7` 目前同样尚未拆包成两帧（而是入队 `HidTransportRecoveryWorkItem` 维持传输读取队列深度），但结合关闭主机端 `HidBth` / `USB Root Hub` 选择性挂起后，可显著减少主机侧主动将链路压入深度挂起的概率。后续若进一步在 `AmtPtpHidFilter` 中补齐 `0xF7` 递归拆包（类似 Linux `hid-magicmouse.c`），还能进一步消除蓝牙干扰或音频并发时的偶发合并丢帧。
+> **Note on `AmtPtpHidFilter` (`MagicTrackpad2ForWindows v2.3`)**: Inspection of `AmtPtpHidFilter/Input.c` shows that `case 0xF7:` currently also falls through to `HidTransportRecoveryWorkItem` rather than recursively unpacking the two sub-packets (unlike Linux's `hid-magicmouse.c`). Disabling host-side selective suspend on `HidBth` and the parent USB Root Hub remains important to minimize host-initiated suspend transitions, and adding recursive `0xF7` unpacking upstream in `AmtPtpHidFilter` is a promising future enhancement for congested 2.4 GHz environments.
 
-### 3.2 轻触吞帧阈值（`0x140001A4C`）
+### 3.2 Light-Touch Deadzone Threshold (`0x140001A4C`)
 
 ```asm
-movzx  ebx, word ptr [rdx+0Ch]       ; 映射后的 TouchMajor
+movzx  ebx, word ptr [rdx+0Ch]       ; Curve-mapped TouchMajor
 ...
-mov    r14d, 0C8h                    ; 阈值 = 200
+mov    r14d, 0C8h                    ; Hardcoded threshold = 200
 ...
-; 若该手指不在上一帧已按下集合中（新触点）：
+; For any contact ID not already active (TipSwitch=1) in the previous frame:
 cmp    bx, r14w                      ; TouchMajor < 200 ?
-jl     140001B94h                    ; -> 直接丢弃该触点
+jl     140001B94h                    ; -> Drop contact
 cmp    word ptr [r11+1Ah], 0         ; Pressure == 0 ?
-je     140001B94h                    ; -> 直接丢弃该触点
+je     140001B94h                    ; -> Drop contact
 ```
 
-相比之下，`AmtPtpHidFilter` 依据触点状态位 `(f->State & 0x4) != 0` 判定 `TipSwitch`，不强制要求 `Pressure > 0`，因此三代 `PID 0324` 上的轻触滑动响应明显更连贯。
+By contrast, `AmtPtpHidFilter` derives `TipSwitch` directly from the touch state bitmask (`(f->State & 0x4) != 0`) without requiring non-zero pressure, preserving feather-light glides on `PID 0324` hardware.
