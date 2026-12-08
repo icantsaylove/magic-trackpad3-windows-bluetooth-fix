@@ -1,0 +1,12 @@
+# Local downloaded binaries & driver packages
+MagicTrackpad_ControlPanel/
+backup*/
+scratch/
+*.exe
+*.zip
+*.sys
+*.cat
+*.dll
+*.pdb
+*.cer
+*.PNF
