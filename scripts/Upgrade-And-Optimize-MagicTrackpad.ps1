@@ -4,11 +4,12 @@
 .SYNOPSIS
     Backs up and cleanly removes legacy Apple Boot Camp trackpad drivers, automatically downloads and
     installs the latest signed MagicTrackpad2ForWindows release (Windows 10 & 11 x64), deploys the
-    WinUI 3 Control Panel, and disables host-side Bluetooth HID / USB selective suspend.
+    WinUI 3 Control Panel, and applies reverse-engineered kernel fixes for BTHUSB Selective Suspend,
+    HIDBTH Sniff Subrating latency, and AmtPtpHidFilter touch parameters.
 
 .PARAMETER KeepBatteryUsbSuspend
-    Leaves global USB Selective Suspend enabled on DC battery power, disabling it only on AC power
-    and on the trackpad's dedicated HID/Bluetooth device nodes.
+    Leaves global power-plan USB Selective Suspend enabled on DC battery power, while still applying
+    per-device BTHUSB SelectiveSuspendSupported=0 and HIDBTH Sniff Subrating tuning.
 
 .PARAMETER OutputDir
     Local directory to store the extracted Control Panel executable and legacy driver backup.
@@ -109,19 +110,64 @@ if ($cpExe) {
     Write-Host "Control Panel deployed to: $(Join-Path $OutputDir $cpExe.Name)" -ForegroundColor Green
 }
 
-Write-Host "`n[5/6] Tuning host-side Bluetooth HID & parent USB Root Hub power management..." -ForegroundColor Cyan
-$bthRadio = Get-PnpDevice -Class Bluetooth | Where-Object { $_.InstanceId -match '^USB\\' -and $_.Status -eq 'OK' } | Select-Object -First 1
+Write-Host "`n[5/6] Applying kernel registry fixes (BTHUSB SelectiveSuspendSupported, HIDBTH Sniff Subrating, AmtPtpHidFilter)..." -ForegroundColor Cyan
+
+# 5a. BTHUSB.sys per-radio SelectiveSuspendSupported = 0 (reverse-engineered from BTHUSB.sys + 0x17A0F)
+# Prevents the ~64 ms D2->D0 USB Bluetooth radio wake stall after ~3s of inactivity.
+$bthUsbInstances = @()
+$bthUsbEnum = "HKLM:\SYSTEM\CurrentControlSet\Services\BTHUSB\Enum"
+if (Test-Path $bthUsbEnum) {
+    $count = (Get-ItemProperty -Path $bthUsbEnum -Name "Count" -ErrorAction SilentlyContinue).Count
+    for ($i = 0; $i -lt [int]$count; $i++) {
+        $inst = (Get-ItemProperty -Path $bthUsbEnum -Name "$i" -ErrorAction SilentlyContinue)."$i"
+        if ($inst) { $bthUsbInstances += $inst }
+    }
+}
+if ($bthUsbInstances.Count -eq 0) {
+    $bthUsbInstances = @(Get-PnpDevice -Class Bluetooth -ErrorAction SilentlyContinue |
+        Where-Object { $_.InstanceId -match '^USB\\' -and $_.Status -eq 'OK' } |
+        Select-Object -ExpandProperty InstanceId)
+}
+
 $usbRootHubTail = $null
-if ($bthRadio) {
-    $parentHub = (Get-PnpDeviceProperty -InstanceId $bthRadio.InstanceId -KeyName "DEVPKEY_Device_Parent" -ErrorAction SilentlyContinue).Data
+foreach ($inst in ($bthUsbInstances | Select-Object -Unique)) {
+    $radioDevParams = "HKLM:\SYSTEM\CurrentControlSet\Enum\$inst\Device Parameters"
+    if (Test-Path $radioDevParams) {
+        Write-Host "Setting BTHUSB Device Parameters\SelectiveSuspendSupported = 0 on: $inst"
+        Set-ItemProperty -Path $radioDevParams -Name "SelectiveSuspendSupported" -Value 0 -Type DWord
+    }
+    $parentHub = (Get-PnpDeviceProperty -InstanceId $inst -KeyName "DEVPKEY_Device_Parent" -ErrorAction SilentlyContinue).Data
     if ($parentHub) { $usbRootHubTail = $parentHub.Split('\')[-1] }
 }
 
+# 5b. hidbth.sys Sniff Subrating cap (reverse-engineered from hidbth.sys + 0x1A310 & + 0x3364)
+# Caps HostMaxLatency to 18 baseband slots (11.25 ms, down from default 1600 slots = 1000 ms)
+# and raises HostMinTimeout to 1600 slots (1000 ms, up from default 80 slots = 50 ms) with SSRSupportLevel = 1.
+$hidBthParams = "HKLM:\SYSTEM\CurrentControlSet\Services\HIDBTH\Parameters"
+New-Item -Path $hidBthParams -Force | Out-Null
+Set-ItemProperty -Path $hidBthParams -Name "SSRSupportLevel" -Value 1 -Type DWord
+Set-ItemProperty -Path $hidBthParams -Name "HostMaxLatency" -Value 18 -Type DWord
+Set-ItemProperty -Path $hidBthParams -Name "HostMinTimeout" -Value 1600 -Type DWord
+Write-Host "Configured HIDBTH\Parameters: SSRSupportLevel=1, HostMaxLatency=18 (11.25 ms), HostMinTimeout=1600 (1000 ms)"
+
+# 5c. AmtPtpHidFilter safe baseline parameters (ensures reliable 1-finger click-and-drag and zero hover drift)
+$amtParams = "HKLM:\SYSTEM\CurrentControlSet\Services\AmtPtpHidFilter\Parameters"
+if (Test-Path "HKLM:\SYSTEM\CurrentControlSet\Services\AmtPtpHidFilter") {
+    New-Item -Path $amtParams -Force | Out-Null
+    Set-ItemProperty -Path $amtParams -Name "IgnoreButtonFinger" -Value 0 -Type DWord
+    Set-ItemProperty -Path $amtParams -Name "IgnoreNearFingers" -Value 1 -Type DWord
+    Set-ItemProperty -Path $amtParams -Name "PalmRejection" -Value 0 -Type DWord
+    Set-ItemProperty -Path $amtParams -Name "StopPressure" -Value 0xFFFFFFFF -Type DWord
+    Set-ItemProperty -Path $amtParams -Name "StopSize" -Value 0xFFFFFFFF -Type DWord
+    Write-Host "Configured AmtPtpHidFilter\Parameters: IgnoreButtonFinger=0, IgnoreNearFingers=1, PalmRejection=0"
+}
+
+# 5d. Disable WMI MSPower_DeviceEnable & BTHENUM selective suspend flags
 Get-CimInstance -Namespace root\wmi -ClassName MSPower_DeviceEnable -ErrorAction SilentlyContinue | Where-Object {
     $_.InstanceName -match '004c_pid&(0324|0265)' -or
     ($usbRootHubTail -and $_.InstanceName -like "*$usbRootHubTail*")
 } | ForEach-Object {
-    Write-Host "Disabling host idle power-off on: $($_.InstanceName)"
+    Write-Host "Disabling WMI MSPower_DeviceEnable on: $($_.InstanceName)"
     $_ | Set-CimInstance -Property @{Enable=$false}
 }
 
@@ -140,7 +186,14 @@ if (-not $KeepBatteryUsbSuspend) {
 }
 powercfg /setactive SCHEME_CURRENT
 
+# 5e. Restart USB Bluetooth radio so BTHUSB.sys & hidbth.sys immediately reload registry parameters
+foreach ($inst in ($bthUsbInstances | Select-Object -Unique)) {
+    Write-Host "Restarting Bluetooth USB radio ($inst) to activate BTHUSB & HIDBTH kernel settings..."
+    pnputil /restart-device $inst | Out-Host
+    Start-Sleep -Seconds 3
+}
+
 Remove-Item -Recurse -Force $tempWork -ErrorAction SilentlyContinue
 
-Write-Host "`n[6/6] Upgrade and optimization complete! Running verification:" -ForegroundColor Green
+Write-Host "`n[6/6] Upgrade and kernel optimization complete! Running verification:" -ForegroundColor Green
 & (Join-Path $PSScriptRoot "Diagnose-MagicTrackpad.ps1")

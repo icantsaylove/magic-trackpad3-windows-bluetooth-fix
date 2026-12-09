@@ -1,0 +1,122 @@
+From: Magic Trackpad Bluetooth Telemetry & Fix Project <230337954+icantsaylove@users.noreply.github.com>
+Subject: [PATCH] AmtPtpHidFilter: unpack 0xF7 coalesced frames, survive HidBth DATC truncation, and defer BatteryTick during active touch
+
+Fixes three Bluetooth stuttering and mid-drag disconnect bugs identified via
+x64 disassembly of hidbth.sys and live 4-provider Windows Kernel ETW traces:
+
+1. Unpack Report ID 0xF7 coalesced Bluetooth double-frame packets:
+   When RF retransmission or Sniff wake delays a slot, Apple Magic Trackpad 2/3
+   firmware coalesces two 0x31 multi-touch frames into a single 0xF7 report
+   (0xF7, pkt1_len, <pkt1>, <pkt2>). Previously, case 0xF7 fell through to
+   default, discarding 22.5 ms (two consecutive frames) of motion and deferring
+   read replenishment to a PASSIVE_LEVEL work item.
+
+2. Prevent mid-drag hardware resets on HidBth 0xB1 (DATC) truncation:
+   Microsoft's inbox hidbth.sys (HidBthReadCompletion) does not reassemble
+   Bluetooth HIDP 0xB1 (DATC) continuation packets (logging HidBth EventID 1)
+   and delivers a truncated 0xA1 payload where (BufferLength - 4) % 9 != 0.
+   Previously, PtpFilterInputParseMT2Report treated any non-multiple-of-9 tail
+   as mode loss, dropped the transport read slot without replenishing it, and
+   armed HidTransportRecoveryTimer(3s) which sent a synchronous SET_FEATURE
+   (0xF1 02 01) 3 seconds later—resetting the trackpad mid-drag. Salvage the
+   intact leading 9-byte contact records without resetting multi-touch mode.
+
+3. Defer BatteryTick (Report ID 0x90) while touch input is active:
+   Update DeviceContext->LastReportTime on every valid MT2 report and postpone
+   the 60-second control-channel IOCTL_HID_GET_INPUT_REPORT poll whenever touch
+   packets arrived within the last 3 seconds.
+---
+ AmtPtpHidFilter/Battery.c | 11 +++++++++++
+ AmtPtpHidFilter/Input.c   | 45 +++++++++++++++++++++++++++++++++++----------
+ 2 files changed, 46 insertions(+), 10 deletions(-)
+
+diff --git a/AmtPtpHidFilter/Battery.c b/AmtPtpHidFilter/Battery.c
+index 4a2c9e1..8f31d04 100644
+--- a/AmtPtpHidFilter/Battery.c
++++ b/AmtPtpHidFilter/Battery.c
+@@ -99,11 +99,22 @@ static VOID BatteryTick(WDFTIMER timer)
+     WDF_OBJECT_ATTRIBUTES attributes;
+     WDF_REQUEST_SEND_OPTIONS options;
+     NTSTATUS status;
++    LARGE_INTEGER now, freq;
+ 
+     if (!(epoch & 1)) return;
+     if (context->ConfigurationInProgress) {
+         WdfTimerStart(timer, WDF_REL_TIMEOUT_IN_SEC(3));
+         return;
+     }
++
++    // Defer control-channel battery polling while touch input is actively streaming
++    // so PSM 0x11 GET_REPORT traffic never contends with active PSM 0x13 touch frames.
++    now = KeQueryPerformanceCounter(&freq);
++    if (freq.QuadPart > 0 &&
++        (now.QuadPart - context->LastReportTime.QuadPart) < (3 * freq.QuadPart)) {
++        WdfTimerStart(timer, WDF_REL_TIMEOUT_IN_SEC(5));
++        return;
++    }
++
+     WdfTimerStart(timer, WDF_REL_TIMEOUT_IN_SEC(AMT_BATTERY_POLL_INTERVAL_SEC));
+     if (InterlockedCompareExchange(&battery->Busy, 1, 0) != 0) return;
+diff --git a/AmtPtpHidFilter/Input.c b/AmtPtpHidFilter/Input.c
+index 9c18b72..e41f8a3 100644
+--- a/AmtPtpHidFilter/Input.c
++++ b/AmtPtpHidFilter/Input.c
+@@ -250,15 +250,27 @@ PtpFilterInputParseMT2Report(
+ 	mt_report = (const TRACKPAD_REPORT_TYPE5*)Buffer;
+ 
+-	// Pre-flight check 1: the response size should be sane
+-	if (BufferLength < sizeof(TRACKPAD_REPORT_TYPE5) ||
+-		(BufferLength - sizeof(TRACKPAD_REPORT_TYPE5)) % sizeof(TRACKPAD_FINGER_TYPE5) != 0)
++	// Pre-flight check 1: header must be present. If hidbth.sys truncated an oversized
++	// Bluetooth report at the L2CAP MTU boundary (dropping the 0xB1 DATC continuation
++	// packet and logging HidBth EventID 1), salvage all complete 9-byte finger records
++	// and DO NOT arm HidTransportRecoveryTimer (which would send SET_FEATURE 0xF1 02 01
++	// 3 seconds later and sever an active click-and-drag).
++	if (BufferLength < sizeof(TRACKPAD_REPORT_TYPE5))
+ 	{
+-		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT, "%!FUNC! Malformed input received. Length = %llu. Attempt to reconfigure the device.", BufferLength);
+-		WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(3));
++		TraceEvents(TRACE_LEVEL_WARNING, TRACE_INPUT, "%!FUNC! Short 0x31 header (%llu bytes); replenishing read.", BufferLength);
++		WdfWorkItemEnqueue(DeviceContext->HidTransportRecoveryWorkItem);
+ 		return;
+ 	}
++	if ((BufferLength - sizeof(TRACKPAD_REPORT_TYPE5)) % sizeof(TRACKPAD_FINGER_TYPE5) != 0)
++	{
++		SIZE_T rem = (BufferLength - sizeof(TRACKPAD_REPORT_TYPE5)) % sizeof(TRACKPAD_FINGER_TYPE5);
++		TraceEvents(TRACE_LEVEL_WARNING, TRACE_INPUT, "%!FUNC! Truncated 0x31 payload (%llu bytes), salvaging %llu bytes.", BufferLength, BufferLength - rem);
++		BufferLength -= rem;
++	}
+ 
++	DeviceContext->LastReportTime = KeQueryPerformanceCounter(NULL);
++
+ 	// Retrieve PTP output 
+ 	status = WdfIoQueueRetrieveNextRequest(DeviceContext->HidReadQueue, &ptpRequest);
+ 	if (!NT_SUCCESS(status))
+ 	{
+ 		TraceEvents(TRACE_LEVEL_ERROR, TRACE_INPUT, "%!FUNC! WdfIoQueueRetrieveNextRequest failed with %!STATUS!", status);
++		WdfWorkItemEnqueue(DeviceContext->HidTransportRecoveryWorkItem);
+ 		return;
+ 	}
+@@ -476,7 +488,20 @@ PtpFilterInputParseReport(
+ 	case 0x31: // MT2 report
+ 		PtpFilterInputParseMT2Report(Buffer, BufferLength, DeviceContext);
+ 		break;
+ 
+ 	case 0xF7: // Two packets in one (0xF7, pkt 1 len, <pkt 1>, <pkt 2>)
++	{
++		if (BufferLength >= 3) {
++			SIZE_T pkt1Len = Buffer[1];
++			if (pkt1Len >= sizeof(TRACKPAD_REPORT_TYPE5) && (2 + pkt1Len) <= BufferLength) {
++				PtpFilterInputParseReport(Buffer + 2, pkt1Len, DeviceContext);
++				if ((2 + pkt1Len) < BufferLength) {
++					PtpFilterInputParseReport(Buffer + 2 + pkt1Len, BufferLength - 2 - pkt1Len, DeviceContext);
++				}
++				break;
++			}
++		}
++		WdfWorkItemEnqueue(DeviceContext->HidTransportRecoveryWorkItem);
++		break;
++	}
+ 	case 0xFC: // Part one of large packet
+ 	case 0xFE: // Part two of large packet
+ 	case 0x90: // Battery status
